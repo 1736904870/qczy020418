@@ -12747,10 +12747,17 @@ const delay = minDelay + Math.random() * (maxDelay - minDelay);
     }
 
     /**
-     * 导出全部数据（全部备份）
+     * 导出全部数据（全部备份）—— 字段与绑定方式对齐标准版
      */
     async exportAllData() {
-        // 只提取需要持久化的数据，避免混入运行时对象（如 Audio、DOM 元素等）
+        // 状态卡：先强制 flush，再从内存取最新快照，保证备份包含刚改的所有内容
+        if (typeof window.scFlushForBackup === 'function') {
+            try { await window.scFlushForBackup(); } catch (e) { console.warn('状态卡 flush 失败', e); }
+        }
+        const statusCardSnapshot =
+            (typeof window.scGetStateForBackup === 'function' && window.scGetStateForBackup()) ||
+            (window._appIDB ? (window._appIDB.get('seven_and_wish_status_card') || null) : null);
+
         const persistentData = {
             selfInfo: this.appData.selfInfo,
             otherInfo: this.appData.otherInfo,
@@ -12758,36 +12765,51 @@ const delay = minDelay + Math.random() * (maxDelay - minDelay);
             phraseGroups: this.appData.phraseGroups,
             stickers: this.appData.stickers,
             selfStickers: this.appData.selfStickers || [],           // 用户自己的表情包
-            sendSettings: this.appData.sendSettings,                // 含拼字卡设置
+            sendSettings: this.appData.sendSettings,
             appearanceSettings: this.appData.appearanceSettings,
             backgroundSettings: this.appData.backgroundSettings,
             tarotSettings: this.appData.tarotSettings,
             communicationSettings: this.appData.communicationSettings,
             groupSettings: this.appData.groupSettings,
             musicSettings: this.appData.musicSettings,
-            pokeSettings: this.appData.pokeSettings, // 新增拍一拍设置
-            selfPokeSettings: this.appData.selfPokeSettings || { phrases: [] }, // 用户自己的拍一拍文案
-            letterSettings: this.appData.letterSettings || null,    // 写信设置（主动写信/回信间隔、字卡条数）
-            letterAutoNext: this.appData.letterAutoNext || null,    // 下一封主动来信时间戳
-            letterReplies: this.appData.letterReplies || [],        // 收信箱信件记录（回信+主动来信）
-            pendingLetterMap: this.appData.pendingLetterMap || {},  // 待收信件映射
-            pendingLetterId: this.appData.pendingLetterId || null,  // 待收信件ID
-            callBackground: this.dataManager.getCallBackground ? this.dataManager.getCallBackground() || null : null,  // 来电背景
-            rejectSettings: this.dataManager.getRejectSettings ? this.dataManager.getRejectSettings() || null : null,  // 拒接设置
-            statusCard: window._appIDB ? (window._appIDB.get('seven_and_wish_status_card') || null) : null,  // 状态卡全部数据（主题/心情/时空/轨迹/穿搭/背景等）
+            pokeSettings: this.appData.pokeSettings,
+            selfPokeSettings: this.appData.selfPokeSettings || { phrases: [] },
+            // 写信模块完整字段（草稿/回信调度/上次寄信时间此前漏导出）
+            letterSettings: this.appData.letterSettings || null,
+            letterAutoNext: this.appData.letterAutoNext || null,
+            letterContent: this.appData.letterContent || '',
+            letterReplyScheduled: this.appData.letterReplyScheduled || null,
+            letterLastSendTime: this.appData.letterLastSendTime || null,
+            letterReplies: this.appData.letterReplies || [],
+            pendingLetterMap: this.appData.pendingLetterMap || {},
+            pendingLetterId: this.appData.pendingLetterId || null,
+            // 状态卡：两种字段名都带上，方便与标准版互相恢复
+            statusCard: statusCardSnapshot,
+            statusCardData: statusCardSnapshot,
             drawnCards: Array.from(this.appData.drawnCards || []),
             loveDays: this.appData.loveDays,
             readNoReplyMessageIds: this.appData.readNoReplyMessageIds,
-            todayDate: this.appData.todayDate
+            todayDate: this.appData.todayDate,
+            // 夜间模式与主题（本文件已有，此前未纳入备份）
+            nightMode: (function () { try { return localStorage.getItem('night_mode_enabled'); } catch (e) { return null; } })(),
+            themeData: (function () {
+                try {
+                    return {
+                        current: JSON.parse(localStorage.getItem('mjThemeCurrentV1') || 'null'),
+                        presets: JSON.parse(localStorage.getItem('mjThemePresetsV2') || 'null')
+                    };
+                } catch (e) { return null; }
+            })()
         };
 
         const backupData = {
             type: 'full-backup',
             exportDate: new Date().toISOString(),
-            appData: persistentData
+            appData: persistentData,
+            statusCard: statusCardSnapshot
         };
 
-        // 音乐音频媒体（IndexedDB 里的音频本体）转 base64 一起打包进备份
+        // 音乐音频媒体转 base64 一起打包进备份
         try {
             if (window._mjMusicMedia) backupData.appData.musicMedia = await window._mjMusicMedia.allBase64();
         } catch (e) { console.warn('音乐媒体打包失败', e); }
@@ -12835,150 +12857,158 @@ const delay = minDelay + Math.random() * (maxDelay - minDelay);
             exportAllBtn.addEventListener('click', () => this.exportAllData());
         }
         
-        // 全部备份导入
-const importAllBtn = document.getElementById('importAllSettingsBtn');
-if (importAllBtn) {
-    importAllBtn.addEventListener('click', () => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json';
-        input.onchange = (e) => {
-            const file = e.target.files[0];
-            if (!file) return;
-            const reader = new FileReader();
-            reader.onload = (ev) => {
-                try {
-                    const backup = JSON.parse(ev.target.result);
-                    if (backup.type !== 'full-backup' && !backup.appData) {
-                        throw new Error('不是有效的全部备份文件');
-                    }
-                    if (!confirm('导入全部备份将覆盖所有当前数据，确定继续吗？')) return;
-                    
-                    // ========== 处理导入逻辑 ==========
-                    if (backup.appData) {
-                        // 用户信息
-                        if (backup.appData.selfInfo) this.appData.selfInfo = backup.appData.selfInfo;
-                        if (backup.appData.otherInfo) this.appData.otherInfo = backup.appData.otherInfo;
-                        
-                        // 消息记录
-                        if (backup.appData.messages) this.appData.messages = backup.appData.messages;
-                        
-                        // 【关键修复】词条分组数据 - 确保完整导入
-                        if (backup.appData.phraseGroups) {
-                            this.appData.phraseGroups = backup.appData.phraseGroups;
-                            // 更新全局词条列表
-                            this.appData.responsePhrases = this.dataManager.getAllEnabledPhrases();
-                        } else if (backup.appData.responsePhrases) {
-                            // 兼容旧版本备份（没有分组的数据）
-                            const defaultGroup = {
-                                id: 'default_' + Date.now(),
-                                name: '默认分组',
-                                enabled: true,
-                                phrases: backup.appData.responsePhrases
-                            };
-                            this.appData.phraseGroups = {
-                                groups: [defaultGroup],
-                                currentGroupId: defaultGroup.id
-                            };
-                            this.appData.responsePhrases = backup.appData.responsePhrases;
-                        }
-                        
-                        // 表情包
-                        if (backup.appData.stickers) this.appData.stickers = backup.appData.stickers;
-
-                        // 用户自己的表情包
-                        if (backup.appData.selfStickers) {
-                            this.appData.selfStickers = backup.appData.selfStickers;
-                            this.dataManager.saveSelfStickers(this.appData.selfStickers);
-                        }
-
-                        // 发送设置
-                        if (backup.appData.sendSettings) this.appData.sendSettings = backup.appData.sendSettings;
-                        
-                        // 外观设置
-                        if (backup.appData.appearanceSettings) {
-                            this.appData.appearanceSettings = backup.appData.appearanceSettings;
-                            if (this.appData.appearanceSettings.loveStartDate) {
-                                this.appData.appearanceSettings.loveStartDate = new Date(this.appData.appearanceSettings.loveStartDate);
+        // 全部备份导入（字段绑定方式对齐标准版：逐项写回内存 + 对应存储，确保都能恢复）
+        const importAllBtn = document.getElementById('importAllSettingsBtn');
+        if (importAllBtn) {
+            importAllBtn.addEventListener('click', () => {
+                const input = document.createElement('input');
+                input.type = 'file';
+                input.accept = '.json';
+                input.onchange = (e) => {
+                    const file = e.target.files[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = async (ev) => {
+                        try {
+                            const backup = JSON.parse(ev.target.result);
+                            if (backup.type !== 'full-backup' && !backup.appData) {
+                                throw new Error('不是有效的全部备份文件');
                             }
-                        }
-                        
-                        // 背景设置
-                        if (backup.appData.backgroundSettings) this.appData.backgroundSettings = backup.appData.backgroundSettings;
-                        
-                        // 塔罗牌设置
-                        if (backup.appData.tarotSettings) this.appData.tarotSettings = backup.appData.tarotSettings;
-                        
-                        // 通信设置
-                        if (backup.appData.communicationSettings) this.appData.communicationSettings = backup.appData.communicationSettings;
-                        
-                        // 群聊设置
-                        if (backup.appData.groupSettings) this.appData.groupSettings = backup.appData.groupSettings;
-                        
-                        // 音乐设置
-                        if (backup.appData.musicSettings) this.appData.musicSettings = backup.appData.musicSettings;
+                            if (!confirm('导入全部备份将覆盖所有当前数据，确定继续吗？')) return;
 
-                        // 音乐音频媒体恢复：写回 IndexedDB 媒体库（异步，不阻塞导入流程）
-                        if (Array.isArray(backup.appData.musicMedia) && window._mjMusicMedia) {
-                            try { window._mjMusicMedia.restore(backup.appData.musicMedia); } catch (e) { console.warn('音乐媒体恢复失败', e); }
-                        }
-                        
-                        // 拍一拍设置
-                        if (backup.appData.pokeSettings) this.appData.pokeSettings = backup.appData.pokeSettings;
+                            // ========== 处理导入逻辑 ==========
+                            if (backup.appData) {
+                                const d = this.dataManager;
 
-                        // 用户自己的拍一拍文案
-                        if (backup.appData.selfPokeSettings) {
-                            this.appData.selfPokeSettings = backup.appData.selfPokeSettings;
-                            this.dataManager.saveSelfPokeSettings(this.appData.selfPokeSettings);
-                        }
+                                // 用户信息
+                                if (backup.appData.selfInfo !== undefined) this.appData.selfInfo = backup.appData.selfInfo;
+                                if (backup.appData.otherInfo !== undefined) this.appData.otherInfo = backup.appData.otherInfo;
 
-                        // 写信设置与信件数据
-                        if (backup.appData.letterSettings) { this.appData.letterSettings = backup.appData.letterSettings; this.dataManager.saveLetterSettings(this.appData.letterSettings); }
-                        if (backup.appData.letterAutoNext) { this.appData.letterAutoNext = backup.appData.letterAutoNext; this.dataManager.saveLetterAutoNext(this.appData.letterAutoNext); }
-                        if (backup.appData.letterReplies) this.appData.letterReplies = backup.appData.letterReplies;
-                        if (backup.appData.pendingLetterMap) this.appData.pendingLetterMap = backup.appData.pendingLetterMap;
-                        if (backup.appData.pendingLetterId) this.appData.pendingLetterId = backup.appData.pendingLetterId;
-                        // 来电背景与拒接设置恢复
-                        if (backup.appData.callBackground && this.dataManager.saveCallBackground) this.dataManager.saveCallBackground(backup.appData.callBackground);
-                        if (backup.appData.rejectSettings && this.dataManager.saveRejectSettings) this.dataManager.saveRejectSettings(backup.appData.rejectSettings);
-                        // 状态卡数据恢复：写回存储并立即通知状态卡模块重载
-                        if (backup.appData.statusCard) {
-                            try {
-                                window._appIDB.set('seven_and_wish_status_card', backup.appData.statusCard);
-                                if (typeof window.scReloadFromStorage === 'function') window.scReloadFromStorage();
-                            } catch (e) { console.warn('状态卡恢复失败', e); }
-                        }
+                                // 消息记录
+                                if (backup.appData.messages !== undefined) this.appData.messages = backup.appData.messages;
 
-                        // 恋爱天数
-                        if (backup.appData.loveDays) this.appData.loveDays = backup.appData.loveDays;
-                        
-                        // 已读不回记录
-                        if (backup.appData.readNoReplyMessageIds) this.appData.readNoReplyMessageIds = backup.appData.readNoReplyMessageIds;
-                        
-                        // 塔罗牌已抽取记录
-                        if (backup.appData.drawnCards && Array.isArray(backup.appData.drawnCards)) {
-                            this.appData.drawnCards = new Set(backup.appData.drawnCards);
+                                // 词条分组（含旧版兼容）
+                                if (backup.appData.phraseGroups) {
+                                    this.appData.phraseGroups = backup.appData.phraseGroups;
+                                    this.appData.responsePhrases = this.dataManager.getAllEnabledPhrases();
+                                } else if (backup.appData.responsePhrases) {
+                                    const defaultGroup = {
+                                        id: 'default_' + Date.now(),
+                                        name: '默认分组',
+                                        enabled: true,
+                                        phrases: backup.appData.responsePhrases
+                                    };
+                                    this.appData.phraseGroups = { groups: [defaultGroup], currentGroupId: defaultGroup.id };
+                                    this.appData.responsePhrases = backup.appData.responsePhrases;
+                                }
+
+                                // 表情包
+                                if (backup.appData.stickers !== undefined) this.appData.stickers = backup.appData.stickers;
+                                if (backup.appData.selfStickers !== undefined) {
+                                    this.appData.selfStickers = backup.appData.selfStickers;
+                                    if (d.saveSelfStickers) d.saveSelfStickers(this.appData.selfStickers);
+                                }
+
+                                // 各项设置
+                                if (backup.appData.sendSettings !== undefined) this.appData.sendSettings = backup.appData.sendSettings;
+                                if (backup.appData.appearanceSettings !== undefined) {
+                                    this.appData.appearanceSettings = backup.appData.appearanceSettings;
+                                    if (this.appData.appearanceSettings.loveStartDate) {
+                                        this.appData.appearanceSettings.loveStartDate = new Date(this.appData.appearanceSettings.loveStartDate);
+                                    }
+                                }
+                                if (backup.appData.backgroundSettings !== undefined) this.appData.backgroundSettings = backup.appData.backgroundSettings;
+                                if (backup.appData.tarotSettings !== undefined) this.appData.tarotSettings = backup.appData.tarotSettings;
+                                if (backup.appData.communicationSettings !== undefined) this.appData.communicationSettings = backup.appData.communicationSettings;
+                                if (backup.appData.groupSettings !== undefined) this.appData.groupSettings = backup.appData.groupSettings;
+                                if (backup.appData.musicSettings !== undefined) this.appData.musicSettings = backup.appData.musicSettings;
+
+                                // 音乐音频媒体恢复
+                                if (Array.isArray(backup.appData.musicMedia) && window._mjMusicMedia) {
+                                    try { window._mjMusicMedia.restore(backup.appData.musicMedia); } catch (e) { console.warn('音乐媒体恢复失败', e); }
+                                }
+
+                                // 拍一拍
+                                if (backup.appData.pokeSettings !== undefined) this.appData.pokeSettings = backup.appData.pokeSettings;
+                                if (backup.appData.selfPokeSettings !== undefined) {
+                                    this.appData.selfPokeSettings = backup.appData.selfPokeSettings;
+                                    if (d.saveSelfPokeSettings) d.saveSelfPokeSettings(this.appData.selfPokeSettings);
+                                }
+
+                                // 写信模块：逐项绑定并立即落盘（此前漏恢复草稿/调度/上次寄信时间）
+                                if (backup.appData.letterSettings !== undefined) { this.appData.letterSettings = backup.appData.letterSettings; if (d.saveLetterSettings) d.saveLetterSettings(this.appData.letterSettings); }
+                                if (backup.appData.letterAutoNext !== undefined) { this.appData.letterAutoNext = backup.appData.letterAutoNext; if (d.saveLetterAutoNext) d.saveLetterAutoNext(this.appData.letterAutoNext); }
+                                if (backup.appData.letterContent !== undefined) { this.appData.letterContent = backup.appData.letterContent; if (d.saveLetterContent) d.saveLetterContent(this.appData.letterContent); }
+                                if (backup.appData.letterReplyScheduled !== undefined) { this.appData.letterReplyScheduled = backup.appData.letterReplyScheduled; if (d.saveLetterReplyScheduled) d.saveLetterReplyScheduled(this.appData.letterReplyScheduled); }
+                                if (backup.appData.letterLastSendTime !== undefined) { this.appData.letterLastSendTime = backup.appData.letterLastSendTime; if (d.saveLetterLastSendTime) d.saveLetterLastSendTime(this.appData.letterLastSendTime); }
+                                if (backup.appData.letterReplies !== undefined) { this.appData.letterReplies = backup.appData.letterReplies; if (d.saveLetterReplies) d.saveLetterReplies(this.appData.letterReplies); }
+                                if (backup.appData.pendingLetterMap !== undefined) { this.appData.pendingLetterMap = backup.appData.pendingLetterMap; if (d.savePendingLetterMap) d.savePendingLetterMap(this.appData.pendingLetterMap); }
+                                if (backup.appData.pendingLetterId !== undefined) { this.appData.pendingLetterId = backup.appData.pendingLetterId; if (d.savePendingLetterId) d.savePendingLetterId(this.appData.pendingLetterId); }
+
+                                // 来电背景与拒接设置
+                                if (backup.appData.callBackground !== undefined && backup.appData.callBackground !== null && d.saveCallBackground) d.saveCallBackground(backup.appData.callBackground);
+                                if (backup.appData.rejectSettings !== undefined && d.saveRejectSettings) d.saveRejectSettings(backup.appData.rejectSettings);
+
+                                // 状态卡：兼容两种字段名，写缓存并立即重载
+                                const scData = backup.appData.statusCardData !== undefined ? backup.appData.statusCardData : backup.appData.statusCard;
+                                if (scData !== undefined && scData !== null) {
+                                    try {
+                                        if (window._appIDB) {
+                                            window._appIDB.set('seven_and_wish_status_card', scData);
+                                            window._appIDB._cache.set('seven_and_wish_status_card', scData);
+                                        }
+                                        if (typeof window.scReloadFromStorage === 'function') window.scReloadFromStorage();
+                                    } catch (e) { console.warn('状态卡恢复失败', e); }
+                                }
+
+                                // 恋爱天数 / 已读不回 / 抽卡记录
+                                if (backup.appData.loveDays !== undefined) this.appData.loveDays = backup.appData.loveDays;
+                                if (backup.appData.readNoReplyMessageIds !== undefined) this.appData.readNoReplyMessageIds = backup.appData.readNoReplyMessageIds;
+                                if (Array.isArray(backup.appData.drawnCards)) this.appData.drawnCards = new Set(backup.appData.drawnCards);
+
+                                // 今日日期（此前漏恢复）
+                                if (backup.appData.todayDate !== undefined) { this.appData.todayDate = backup.appData.todayDate; if (d.saveTodayDate) d.saveTodayDate(this.appData.todayDate); }
+
+                                // 夜间模式开关
+                                if (backup.appData.nightMode !== undefined && backup.appData.nightMode !== null) {
+                                    try { localStorage.setItem('night_mode_enabled', backup.appData.nightMode); } catch (e) {}
+                                }
+
+                                // 主题风格数据
+                                if (backup.appData.themeData) {
+                                    try {
+                                        if (Array.isArray(backup.appData.themeData.presets)) localStorage.setItem('mjThemePresetsV2', JSON.stringify(backup.appData.themeData.presets));
+                                        if (backup.appData.themeData.current) localStorage.setItem('mjThemeCurrentV1', JSON.stringify(backup.appData.themeData.current));
+                                        if (typeof mjInitThemeModule === 'function') mjInitThemeModule();
+                                    } catch (e) { console.warn('主题数据导入失败', e); }
+                                }
+                            }
+
+                            // 顶层状态卡（兼容标准版备份结构）
+                            if (backup.statusCard !== undefined && backup.statusCard !== null && window._appIDB) {
+                                try {
+                                    window._appIDB.set('seven_and_wish_status_card', backup.statusCard);
+                                    window._appIDB._cache.set('seven_and_wish_status_card', backup.statusCard);
+                                } catch (e) {}
+                            }
+
+                            // 重新渲染所有 UI 并统一落盘
+                            this.renderAllUI();
+                            this.saveAllData();
+                            this.showNotification('全部备份恢复成功，即将刷新页面', 'success');
+                            setTimeout(() => location.reload(), 1500);
+                        } catch(e) {
+                            this.showNotification('文件格式错误：' + e.message, 'error');
                         }
-                    }
-                    
-                    // 重新渲染所有UI
-                    this.renderAllUI();
-                    this.saveAllData();
-                    this.showNotification('全部备份恢复成功，即将刷新页面', 'success');
-                    setTimeout(() => location.reload(), 1500);
-                } catch(e) {
-                    this.showNotification('文件格式错误：' + e.message, 'error');
-                }
-            };
-            reader.readAsText(file);
-        };
-        document.body.appendChild(input);
-        input.click();
-        document.body.removeChild(input);
-    });
-}
-        
-        // 清空当前会话
+                    };
+                    reader.readAsText(file);
+                };
+                document.body.appendChild(input);
+                input.click();
+                document.body.removeChild(input);
+            });
+        }
+                // 清空当前会话
         const clearChatBtn = document.getElementById('clearChatBtn');
         if (clearChatBtn) {
             clearChatBtn.addEventListener('click', () => {
